@@ -19,19 +19,19 @@ max_ticket_capacity = st.sidebar.number_input("Max Ticket Capacity (Total Availa
 st.sidebar.markdown("---")
 st.sidebar.subheader("Run Timeline Settings")
 pre_sale_weeks = st.sidebar.number_input(
-    "Pre-Sale Window Length (Weeks Out)", 
-    min_value=4, 
-    max_value=104, 
-    value=36, 
+    "Pre-Sale Window Length (Weeks Out)",
+    min_value=4,
+    max_value=104,
+    value=36,
     step=1,
     help="Number of weeks before opening night that pre-sales begin."
 )
 
 post_opening_weeks = st.sidebar.number_input(
-    "Post-Opening Run Length (Weeks)", 
-    min_value=0, 
-    max_value=26, 
-    value=6, 
+    "Post-Opening Run Length (Weeks)",
+    min_value=0,
+    max_value=26,
+    value=6,
     step=1,
     help="Number of weeks the show continues running and selling after opening night."
 )
@@ -52,16 +52,16 @@ channel_roi_defaults = {
 if use_marketing_budget:
     st.sidebar.markdown("##### Campaign Budget Planner")
     num_campaigns = st.sidebar.number_input("Number of Campaigns / Spends", min_value=1, max_value=6, value=1, step=1)
-    
+
     for c in range(int(num_campaigns)):
         st.sidebar.markdown(f"**Campaign #{c+1}**")
         c_week = st.sidebar.number_input(f"Week Out", min_value=-104, max_value=26, value=-12, key=f"m_week_{c}")
         c_channel = st.sidebar.selectbox(f"Channel", list(channel_roi_defaults.keys()), key=f"m_chan_{c}")
         c_spend = st.sidebar.number_input(f"Spend (£)", min_value=100.0, max_value=100000.0, value=2500.0, step=500.0, key=f"m_spend_{c}")
-        
+
         # Allow customizing ROI benchmark if desired
         c_roi = st.sidebar.slider(f"Expected ROI Multiplier", min_value=1.0, max_value=10.0, value=channel_roi_defaults[c_channel], step=0.1, key=f"m_roi_{c}")
-        
+
         marketing_campaigns.append({
             "week": int(c_week),
             "channel": c_channel,
@@ -92,19 +92,19 @@ if uploaded_model_file is not None:
 def stretch_full_lifecycle_curve(pacing_df, target_pre_weeks, target_post_weeks):
     if pacing_df is None:
         return None
-    
+
     orig_min_week = int(pacing_df['Weeks Out'].min())
     orig_max_week = int(pacing_df['Weeks Out'].max())
-    
+
     old_weeks = pacing_df['Weeks Out'].values
     old_pcts = pacing_df['Pacing Pct'].values
-    
+
     pre_mask = old_weeks <= 0
     post_mask = old_weeks >= 0
-    
+
     new_weeks = np.arange(-target_pre_weeks, target_post_weeks + 1)
     new_pcts = np.zeros_like(new_weeks, dtype=float)
-    
+
     for i, w in enumerate(new_weeks):
         if w <= 0:
             if target_pre_weeks > 0 and orig_min_week < 0:
@@ -118,9 +118,69 @@ def stretch_full_lifecycle_curve(pacing_df, target_pre_weeks, target_post_weeks)
             else:
                 old_equiv = w
             new_pcts[i] = np.interp(old_equiv, old_weeks[post_mask], old_pcts[post_mask], left=0.0, right=1.0)
-            
-    new_pcts[-1] = 1.0 
+
+    new_pcts[-1] = 1.0
     return pd.DataFrame({"Weeks Out": new_weeks, "Pacing Pct": new_pcts})
+
+# --- Multi-week forecast helper ---
+# Replaces the old "latest row only" projection.
+# Every usable week implies its own final (cum / pacing_pct). Weeks where
+# the pacing % is tiny are noise (dividing by ~0.005 explodes), so they
+# are excluded below MIN_PACING_PCT. The remaining implied finals are
+# combined by regression through the origin:
+#     F = sum(cum_i * pct_i) / sum(pct_i ** 2)
+# i.e. the least-squares fit of cum = F * pct. High-pacing (later, more
+# reliable) weeks automatically get more weight. Falls back to the
+# latest-week method when fewer than 2 weeks are usable.
+MIN_PACING_PCT = 0.05
+
+def implied_final_from_pacing(weeks, cum_values, pacing_df):
+    """Return (projected_final, diagnostics_df).
+
+    weeks: iterable of 'Weeks Out' values (ints)
+    cum_values: iterable of cumulative values aligned with weeks
+    pacing_df: DataFrame with 'Weeks Out' and 'Pacing Pct'
+    """
+    rows = []
+    for week, cum in zip(weeks, cum_values):
+        if cum is None or (isinstance(cum, float) and np.isnan(cum)):
+            continue
+        if cum <= 0:
+            continue
+        match = pacing_df[pacing_df['Weeks Out'] == int(week)]
+        if not match.empty:
+            pct = float(match['Pacing Pct'].values[0])
+        else:
+            pct = float(np.interp(int(week), pacing_df['Weeks Out'],
+                                  pacing_df['Pacing Pct']))
+        if pct < MIN_PACING_PCT:
+            continue
+        rows.append({
+            "Weeks Out": int(week),
+            "Cumulative": float(cum),
+            "Pacing Pct": pct,
+            "Implied Final": float(cum) / pct,
+        })
+    diagnostics = pd.DataFrame(rows)
+    if len(diagnostics) < 2:
+        return None, diagnostics
+    numerator = float((diagnostics["Cumulative"] * diagnostics["Pacing Pct"]).sum())
+    denominator = float((diagnostics["Pacing Pct"] ** 2).sum())
+    if denominator <= 0:
+        return None, diagnostics
+    return numerator / denominator, diagnostics
+
+def latest_week_final(cum, week, pacing_df):
+    """Old single-week method, kept as the fallback."""
+    match = pacing_df[pacing_df['Weeks Out'] == int(week)]
+    if not match.empty:
+        pct = float(match['Pacing Pct'].values[0])
+    else:
+        pct = float(np.interp(int(week), pacing_df['Weeks Out'],
+                              pacing_df['Pacing Pct']))
+    pct = max(pct, 0.01)
+    return float(cum) / pct
+
 
 # Main Navigation Tabs
 tab1, tab2 = st.tabs(["📈 Active Show Forecast", "🛠️ Build Custom Full-Run Pacing Model"])
@@ -151,10 +211,10 @@ with tab1:
                 has_header = False
             except ValueError:
                 has_header = True
-                
+
             if has_header:
                 df_pasted = pd.read_csv(io.StringIO(pasted_input.strip()), sep=delimiter, header=0)
-                
+
             if df_pasted.shape[1] >= 5:
                 df_pasted = df_pasted.iloc[:, :5]
                 df_pasted.columns = ["Weeks Out", "Sales Value", "Cumulative Value", "Tickets Sold", "Cumulative Tickets"]
@@ -170,8 +230,8 @@ with tab1:
             st.error(f"Could not parse pasted text: {e}")
 
     edited_df = st.data_editor(
-        st.session_state.sales_data, 
-        num_rows="dynamic", 
+        st.session_state.sales_data,
+        num_rows="dynamic",
         use_container_width=True,
         column_config={
             "Weeks Out": st.column_config.NumberColumn("Weeks Out", format="%d"),
@@ -188,7 +248,7 @@ with tab1:
         for col in ['Weeks Out', 'Sales Value', 'Cumulative Value', 'Tickets Sold', 'Cumulative Tickets']:
             if col in clean_df.columns:
                 clean_df[col] = pd.to_numeric(clean_df[col], errors='coerce')
-                
+
         clean_df = clean_df.dropna(subset=['Weeks Out', 'Cumulative Value', 'Cumulative Tickets'])
         clean_df = clean_df.sort_values('Weeks Out')
 
@@ -223,56 +283,86 @@ with tab1:
                 latest_week = int(latest_row['Weeks Out'])
                 latest_cum_gross = latest_row['Cumulative Value']
                 latest_cum_tix = latest_row['Cumulative Tickets']
-                
-                # --- Marketing Budget & ROI Adjustment ---
-                effective_cum_gross = latest_cum_gross
-                effective_cum_tix = latest_cum_tix
+
+                # --- Marketing Budget & ROI Adjustment (per week) ---
+                # Same adjustment as before, but applied to every week, not
+                # just the latest one: for each row, subtract 50% of the
+                # expected marketing revenue from campaigns up to that
+                # week, floored at 85% of the raw cumulative. Totals below
+                # (spend / expected revenue) are still for the latest week,
+                # so the ROI summary box is unchanged.
                 total_marketing_spend = 0.0
                 total_expected_marketing_revenue = 0.0
-
                 if use_marketing_budget and marketing_campaigns:
                     for camp in marketing_campaigns:
                         if camp["week"] <= latest_week:
                             total_marketing_spend += camp["spend"]
-                            rev_generated = camp["spend"] * camp["roi"]
-                            total_expected_marketing_revenue += rev_generated
-                    
-                    # Normalize cumulative sales by removing estimated marketing-driven revenue bump up to current week
-                    effective_cum_gross = max(latest_cum_gross - (total_expected_marketing_revenue * 0.5), latest_cum_gross * 0.85)
-                    effective_cum_tix = max(latest_cum_tix - ((total_expected_marketing_revenue / 35.0) * 0.5), latest_cum_tix * 0.85)
+                            total_expected_marketing_revenue += camp["spend"] * camp["roi"]
 
-                # --- Revenue Projection Match ---
-                match_rev = rev_pacing_df[rev_pacing_df['Weeks Out'] == latest_week]
-                if not match_rev.empty:
-                    exp_rev_pct = float(match_rev['Pacing Pct'].values[0])
-                else:
-                    exp_rev_pct = float(np.interp(latest_week, rev_pacing_df['Weeks Out'], rev_pacing_df['Pacing Pct']))
-                exp_rev_pct = max(exp_rev_pct, 0.01)
-                
-                projected_final_gross = effective_cum_gross / exp_rev_pct
+                def effective_series(cum_col, is_tickets=False):
+                    out = []
+                    for _, row in clean_df.iterrows():
+                        cum = float(row[cum_col])
+                        if use_marketing_budget and marketing_campaigns:
+                            rev_up_to_week = sum(
+                                c["spend"] * c["roi"]
+                                for c in marketing_campaigns
+                                if c["week"] <= int(row['Weeks Out'])
+                            )
+                            if is_tickets:
+                                adj = (rev_up_to_week / 35.0) * 0.5
+                            else:
+                                adj = rev_up_to_week * 0.5
+                            cum = max(cum - adj, cum * 0.85)
+                        out.append(cum)
+                    return out
+
+                eff_gross = effective_series('Cumulative Value')
+                eff_tix = effective_series('Cumulative Tickets', is_tickets=True)
+
+                # --- Revenue Projection: multi-week regression ---
+                projected_final_gross, rev_diag = implied_final_from_pacing(
+                    clean_df['Weeks Out'], eff_gross, rev_pacing_df)
+                rev_method = f"Multi-week regression ({len(rev_diag)} usable weeks, pacing >= {MIN_PACING_PCT:.0%})"
+                if projected_final_gross is None:
+                    projected_final_gross = latest_week_final(
+                        eff_gross[-1], latest_week, rev_pacing_df)
+                    rev_method = "Fallback: latest week only (fewer than 2 usable weeks)"
                 projected_final_gross = min(projected_final_gross, max_gross_gp)
-                
+
                 full_timeline_rev = rev_pacing_df.copy()
                 full_timeline_rev['Projected Gross'] = full_timeline_rev['Pacing Pct'] * projected_final_gross
                 full_timeline_rev['Gross Floor'] = full_timeline_rev['Projected Gross'] * 0.92
                 full_timeline_rev['Gross Ceiling'] = full_timeline_rev['Projected Gross'] * 1.08
 
-                # --- Ticket Projection Match ---
-                match_tix = tix_pacing_df[tix_pacing_df['Weeks Out'] == latest_week]
-                if not match_tix.empty:
-                    exp_tix_pct = float(match_tix['Pacing Pct'].values[0])
-                else:
-                    exp_tix_pct = float(np.interp(latest_week, tix_pacing_df['Weeks Out'], tix_pacing_df['Pacing Pct']))
-                exp_tix_pct = max(exp_tix_pct, 0.01)
-                
-                projected_final_tix = effective_cum_tix / exp_tix_pct
+                # --- Ticket Projection: multi-week regression ---
+                projected_final_tix, tix_diag = implied_final_from_pacing(
+                    clean_df['Weeks Out'], eff_tix, tix_pacing_df)
+                tix_method = f"Multi-week regression ({len(tix_diag)} usable weeks, pacing >= {MIN_PACING_PCT:.0%})"
+                if projected_final_tix is None:
+                    projected_final_tix = latest_week_final(
+                        eff_tix[-1], latest_week, tix_pacing_df)
+                    tix_method = "Fallback: latest week only (fewer than 2 usable weeks)"
                 projected_final_tix = min(projected_final_tix, max_ticket_capacity)
-                
+
                 full_timeline_tix = tix_pacing_df.copy()
                 full_timeline_tix['Projected Tickets'] = full_timeline_tix['Pacing Pct'] * projected_final_tix
                 full_timeline_tix['Ticket Floor'] = full_timeline_tix['Projected Tickets'] * 0.93
                 full_timeline_tix['Ticket Ceiling'] = full_timeline_tix['Projected Tickets'] * 1.07
-                
+
+                # --- How the forecast was built (diagnostic) ---
+                st.markdown("---")
+                st.subheader("🔍 Forecast Basis — Implied Final per Week")
+                st.caption(f"Revenue: {rev_method}. Tickets: {tix_method}. "
+                           "Each week implies a final (cumulative ÷ pacing %). "
+                           "Weeks below 5% pacing are excluded as noise.")
+                if not rev_diag.empty:
+                    st.markdown("##### Revenue — implied final by week")
+                    st.dataframe(rev_diag, use_container_width=True)
+                if not tix_diag.empty:
+                    st.markdown("##### Tickets — implied final by week")
+                    st.dataframe(tix_diag, use_container_width=True)
+
                 # --- Extract Milestone Readouts ---
                 op_rev_row = full_timeline_rev[full_timeline_rev['Weeks Out'] == 0]
                 opening_gross = float(op_rev_row['Projected Gross'].values[0]) if not op_rev_row.empty else 0.0
@@ -297,7 +387,7 @@ with tab1:
                     ax_r.grid(True, linestyle='--', alpha=0.6)
                     ax_r.legend(fontsize=8)
                     st.pyplot(fig_r)
-                    
+
                 with col_f2:
                     st.subheader("Ticket Projection & Scenario Bands")
                     fig_t, ax_t = plt.subplots(figsize=(8, 4))
@@ -311,26 +401,26 @@ with tab1:
                     ax_t.grid(True, linestyle='--', alpha=0.6)
                     ax_t.legend(fontsize=8)
                     st.pyplot(fig_t)
-                
+
                 # --- Weekly Velocity & ATP Analytics Section with Baseline Comparison ---
                 st.markdown("---")
                 st.subheader("📈 Weekly Velocity & Average Ticket Price (ATP) Analysis")
-                
+
                 smoothing_window = st.slider("Velocity Smoothing Window (Moving Average)", min_value=1, max_value=4, value=1, step=1)
-                
+
                 analysis_df = clean_df.copy()
                 if 'Sales Value' not in analysis_df.columns and 'Cumulative Value' in analysis_df.columns:
                     analysis_df['Sales Value'] = analysis_df['Cumulative Value'].diff().fillna(analysis_df['Cumulative Value'])
                 if 'Tickets Sold' not in analysis_df.columns and 'Cumulative Tickets' in analysis_df.columns:
                     analysis_df['Tickets Sold'] = analysis_df['Cumulative Tickets'].diff().fillna(analysis_df['Cumulative Tickets'])
-                
+
                 analysis_df['ATP'] = analysis_df['Cumulative Value'] / analysis_df['Cumulative Tickets']
-                
+
                 if smoothing_window > 1:
                     analysis_df['Sales Value'] = analysis_df['Sales Value'].rolling(window=smoothing_window, min_periods=1).mean()
-                
+
                 rev_pct_diff = rev_pacing_df.set_index('Weeks Out')['Pacing Pct'].diff().fillna(0) * projected_final_gross
-                
+
                 v_col1, v_col2 = st.columns(2)
                 with v_col1:
                     st.markdown("##### Weekly Incremental Sales vs. Model Baseline")
@@ -343,7 +433,7 @@ with tab1:
                     ax_v.grid(True, linestyle='--', alpha=0.5)
                     ax_v.legend(fontsize=8)
                     st.pyplot(fig_v)
-                    
+
                 with v_col2:
                     st.markdown("##### Average Ticket Price (Yield) Trend")
                     fig_a, ax_a = plt.subplots(figsize=(7, 3))
@@ -370,7 +460,7 @@ with tab1:
                 # --- Milestone Readout Section ---
                 st.markdown("---")
                 st.subheader("🎯 Opening vs. Closing Milestone Readout")
-                
+
                 m_col1, m_col2 = st.columns(2)
                 with m_col1:
                     st.markdown("#### 💷 Revenue (Gross GP)")
@@ -396,8 +486,8 @@ with tab2:
     st.markdown(f"Upload past show sales reports. Assign custom weights to each file if certain historical shows are more relevant than others.")
 
     uploaded_historical_files = st.file_uploader(
-        "Upload Past Show Files (Select multiple CSV/Excel files)", 
-        type=["csv", "xlsx", "xls"], 
+        "Upload Past Show Files (Select multiple CSV/Excel files)",
+        type=["csv", "xlsx", "xls"],
         accept_multiple_files=True
     )
 
@@ -410,23 +500,23 @@ with tab2:
         rev_curves = []
         tix_curves = []
         weights_list = []
-        
+
         for file in uploaded_historical_files:
             try:
                 if file.name.endswith('.csv'):
                     df_hist = pd.read_csv(file)
                 else:
                     df_hist = pd.read_excel(file)
-                
+
                 df_hist.columns = [c.strip() for c in df_hist.columns]
-                
+
                 if 'Weeks Out' in df_hist.columns:
                     rev_col = 'Cumulative Value' if 'Cumulative Value' in df_hist.columns else ('Sales Value' if 'Sales Value' in df_hist.columns else None)
                     tix_col = 'Cumulative Tickets' if 'Cumulative Tickets' in df_hist.columns else ('Tickets Sold' if 'Tickets Sold' in df_hist.columns else None)
-                    
+
                     df_hist['Weeks Out'] = pd.to_numeric(df_hist['Weeks Out'], errors='coerce')
                     df_hist = df_hist.dropna(subset=['Weeks Out']).sort_values('Weeks Out')
-                    
+
                     # Process Revenue
                     if rev_col:
                         df_hist[rev_col] = pd.to_numeric(df_hist[rev_col], errors='coerce')
@@ -436,7 +526,7 @@ with tab2:
                             rev_target = 'Cumulative Value'
                         else:
                             rev_target = rev_col
-                            
+
                         if not temp_rev.empty:
                             final_rev = temp_rev[rev_target].iloc[-1]
                             if final_rev > 0:
@@ -456,7 +546,7 @@ with tab2:
                                 if stretched_hist is not None:
                                     rev_curves.append(stretched_hist['Pacing Pct'].values)
                                     weights_list.append(file_weights[file.name])
-                                    
+
                     # Process Tickets
                     if tix_col:
                         df_hist[tix_col] = pd.to_numeric(df_hist[tix_col], errors='coerce')
@@ -466,7 +556,7 @@ with tab2:
                             tix_target = 'Cumulative Tickets'
                         else:
                             tix_target = tix_col
-                            
+
                         if not temp_tix.empty:
                             final_tix = temp_tix[tix_target].iloc[-1]
                             if final_tix > 0:
@@ -487,13 +577,13 @@ with tab2:
                                     tix_curves.append(stretched_hist_tix['Pacing Pct'].values)
             except Exception as e:
                 st.warning(f"Could not parse file {file.name}: {e}")
-                
+
         if rev_curves or tix_curves:
             st.success(f"Successfully processed historical files with weighted blending!")
-            
+
             dual_model_payload = {}
             col_m1, col_m2 = st.columns(2)
-            
+
             with col_m1:
                 if rev_curves:
                     norm_weights = np.array(weights_list) / sum(weights_list)
@@ -502,7 +592,7 @@ with tab2:
                     mean_rev[-1] = 1.0
                     rev_model_df = pd.DataFrame({"Weeks Out": model_timeline_weeks, "Pacing Pct": mean_rev})
                     dual_model_payload["revenue_model"] = rev_model_df.to_dict(orient="records")
-                    
+
                     st.subheader("Custom Weighted Revenue Baseline")
                     fig_rm, ax_rm = plt.subplots(figsize=(7, 4))
                     ax_rm.plot(rev_model_df['Weeks Out'], rev_model_df['Pacing Pct'], color='royalblue', linewidth=2.5, label="Weighted Revenue Pacing")
@@ -510,7 +600,7 @@ with tab2:
                     ax_rm.set_title("Revenue % to Season Close")
                     ax_rm.grid(True, linestyle='--', alpha=0.6)
                     st.pyplot(fig_rm)
-                    
+
             with col_m2:
                 if tix_curves:
                     mean_tix = np.average(tix_curves, axis=0, weights=norm_weights)
@@ -518,7 +608,7 @@ with tab2:
                     mean_tix[-1] = 1.0
                     tix_model_df = pd.DataFrame({"Weeks Out": model_timeline_weeks, "Pacing Pct": mean_tix})
                     dual_model_payload["ticket_model"] = tix_model_df.to_dict(orient="records")
-                    
+
                     st.subheader("Custom Weighted Ticket Baseline")
                     fig_tm, ax_tm = plt.subplots(figsize=(7, 4))
                     ax_tm.plot(tix_model_df['Weeks Out'], tix_model_df['Pacing Pct'], color='seagreen', linewidth=2.5, label="Weighted Ticket Pacing")
@@ -526,7 +616,7 @@ with tab2:
                     ax_tm.set_title("Ticket % to Season Close")
                     ax_tm.grid(True, linestyle='--', alpha=0.6)
                     st.pyplot(fig_tm)
-            
+
             if "revenue_model" in dual_model_payload or "ticket_model" in dual_model_payload:
                 model_json_str = json.dumps(dual_model_payload, indent=2)
                 st.markdown("---")
